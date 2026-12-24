@@ -36,11 +36,49 @@ ALL_KEY_FINGERPRINTS=()
 #===================
 
 check_command() {
+    local action="$1"
+    shift
     if ! "$@"; then
-        echo -e "${RED}${CROSS}${NC} FAILED: $1"
+        echo -e "${RED}${CROSS}${NC} Failed to $action" >&2
+        echo >&2
+        exit 1
+    fi
+}
+
+read_input() {
+    local variable_name="$1" prompt="$2" prompt_color="${3:-$CYAN}"
+    local input_value
+    local LC_ALL=C.UTF-8
+
+    printf -v prompt '\001%b\002%s\001%b\002' "$prompt_color" "$prompt" "$NC"
+    if ! IFS= read -r -e -p "$prompt" input_value; then
+        echo
+        echo -e "${RED}${CROSS}${NC} Failed to read input"
         echo
         exit 1
     fi
+
+    input_value="${input_value#"${input_value%%[![:space:]]*}"}"
+    input_value="${input_value%"${input_value##*[![:space:]]}"}"
+    printf -v "$variable_name" '%s' "$input_value"
+}
+
+show_scenario_title() {
+    local title="$1" rule
+    printf -v rule '%*s' "${#title}" ''
+    rule="${rule// /=}"
+    echo -e "${PURPLE}${rule}${NC}"
+    echo -e "${WHITE}${title}${NC}"
+    echo -e "${PURPLE}${rule}${NC}"
+    echo
+}
+
+show_phase_heading() {
+    local title="$1" rule
+    printf -v rule '%*s' "${#title}" ''
+    echo -e "${GREEN}${title}${NC}"
+    echo -e "${GREEN}${rule// /=}${NC}"
+    echo
 }
 
 check_safe_path() {
@@ -112,18 +150,18 @@ restore_file() {
 }
 
 begin_transaction() {
-    check_command mkdir -p "${STATE_DIR}"
-    check_command chmod 700 "${STATE_DIR}"
+    check_command "create the SSH key manager directory" mkdir -p "${STATE_DIR}"
+    check_command "set SSH key manager directory permissions" chmod 700 "${STATE_DIR}"
     TRANSACTION_DIR=$(mktemp -d "${STATE_DIR}/operation.XXXXXX") || exit 1
-    check_command cp -p "${SSH_CONFIG}" "${TRANSACTION_DIR}/sshd_config"
+    check_command "save the SSH configuration for rollback" cp -p "${SSH_CONFIG}" "${TRANSACTION_DIR}/sshd_config"
     if [[ -f "$AUTHORIZED_KEYS" ]]; then
-        check_command cp -p "$AUTHORIZED_KEYS" "${TRANSACTION_DIR}/authorized_keys"
+        check_command "save authorized keys for rollback" cp -p "$AUTHORIZED_KEYS" "${TRANSACTION_DIR}/authorized_keys"
     fi
     if [[ -f "$MANAGED_FINGERPRINTS" ]]; then
-        check_command cp -p "$MANAGED_FINGERPRINTS" "${TRANSACTION_DIR}/managed_fingerprints"
+        check_command "save managed fingerprints for rollback" cp -p "$MANAGED_FINGERPRINTS" "${TRANSACTION_DIR}/managed_fingerprints"
     fi
     if [[ -f "$LEGACY_KEY" ]]; then
-        check_command cp -p "$LEGACY_KEY" "${TRANSACTION_DIR}/public_key"
+        check_command "save the legacy key record for rollback" cp -p "$LEGACY_KEY" "${TRANSACTION_DIR}/public_key"
     fi
     SSH_DIR_MODE=$(stat -c '%a' -- "$SSH_DIR") || exit 1
     trap rollback_transaction EXIT
@@ -217,35 +255,30 @@ load_ssh_keys() {
             fi
         fi
     done < "$AUTHORIZED_KEYS" || exit 1
-    check_command rm -- "$key_file"
+    check_command "remove the temporary public key file" rm -- "$key_file"
 }
 
 select_ssh_key() {
-    echo -e "${GREEN}SSH Key Selection${NC}"
-    echo -e "${GREEN}=================${NC}"
-    echo
+    local action="$1" i selection
+
     if [[ ${#KEY_LINES[@]} -eq 0 ]]; then
         echo -e "${RED}${CROSS}${NC} No SSH keys installed by this script were found."
         echo
         return 1
     fi
-    echo -e "${CYAN}Select the key to $1:${NC}"
+    echo -e "${CYAN}Select the key to $action:${NC}"
     echo
-    local i selection
     for i in "${!KEY_LABELS[@]}"; do
-        printf '%s. %s\n' "$((i + 1))" "${KEY_LABELS[$i]}"
+        printf '%b%s.%b %s\n' "$WHITE" "$((i + 1))" "$NC" "${KEY_LABELS[$i]}"
     done
     echo
-    echo -ne "${CYAN}Enter key number: ${NC}"
-    if ! LC_ALL=C.UTF-8 read -r -e selection; then
+    read_input selection "Enter key number (1-${#KEY_LINES[@]}): "
+    while [[ ! "$selection" =~ ^[1-9][0-9]*$ || ${#selection} -gt 6 ]] || (( selection > ${#KEY_LINES[@]} )); do
         echo
-        exit 1
-    fi
-    if [[ ! "$selection" =~ ^[1-9][0-9]*$ || ${#selection} -gt 6 ]] || (( selection > ${#KEY_LINES[@]} )); then
         echo -e "${RED}${CROSS}${NC} Invalid key number."
         echo
-        exit 1
-    fi
+        read_input selection "Enter key number (1-${#KEY_LINES[@]}): "
+    done
     SELECTED_KEY="${KEY_LINES[$((selection - 1))]}"
     SELECTED_FINGERPRINT=$(awk '{print $2}' <<< "${KEY_LABELS[$((selection - 1))]}")
     echo
@@ -253,6 +286,8 @@ select_ssh_key() {
 
 remove_selected_key() {
     local i
+    echo -e "${CYAN}${INFO}${NC} Removing the selected SSH key..."
+    echo -e "${GRAY}  ${ARROW}${NC} Updating authorized keys"
     load_ssh_keys
     : > "${TRANSACTION_DIR}/key" || exit 1
     for i in "${!ALL_KEY_FINGERPRINTS[@]}"; do
@@ -265,17 +300,19 @@ remove_selected_key() {
         echo
         exit 1
     fi
-    check_command awk 'NR == FNR { keys[$0] = 1; next } !($0 in keys)' \
+    check_command "prepare the updated authorized keys file" awk 'NR == FNR { keys[$0] = 1; next } !($0 in keys)' \
         "${TRANSACTION_DIR}/key" "$AUTHORIZED_KEYS" > "${TRANSACTION_DIR}/keys.new" || exit 1
-    check_command replace_file "${TRANSACTION_DIR}/keys.new" "$AUTHORIZED_KEYS"
+    check_command "update authorized keys" replace_file "${TRANSACTION_DIR}/keys.new" "$AUTHORIZED_KEYS"
     if [[ -f "$MANAGED_FINGERPRINTS" ]]; then
-        check_command awk -v fingerprint="$SELECTED_FINGERPRINT" '$0 != fingerprint' \
+        check_command "prepare the updated fingerprint list" awk -v fingerprint="$SELECTED_FINGERPRINT" '$0 != fingerprint' \
             "$MANAGED_FINGERPRINTS" > "${TRANSACTION_DIR}/managed.new" || exit 1
-        check_command replace_file "${TRANSACTION_DIR}/managed.new" "$MANAGED_FINGERPRINTS"
+        check_command "update managed fingerprints" replace_file "${TRANSACTION_DIR}/managed.new" "$MANAGED_FINGERPRINTS"
     fi
     if [[ "$SELECTED_FINGERPRINT" = "$LEGACY_FINGERPRINT" ]]; then
-        check_command rm -f -- "$LEGACY_KEY"
+        check_command "remove the legacy key record" rm -f -- "$LEGACY_KEY"
     fi
+    echo -e "${GREEN}${CHECK}${NC} Selected SSH key removed"
+    echo
 }
 
 verify_ssh_connection_context() {
@@ -356,7 +393,7 @@ verify_authorized_keys_path() {
             return 0
         fi
     done
-    echo -e "${RED}${CROSS}${NC} Effective AuthorizedKeysFile does not include ${BLUE}${AUTHORIZED_KEYS}${NC}."
+    echo -e "${RED}${CROSS}${NC} Failed to verify AuthorizedKeysFile. It does not include ${BLUE}${AUTHORIZED_KEYS}${NC}."
     echo
     exit 1
 }
@@ -377,7 +414,7 @@ verify_authentication_settings() {
         { [[ "$mode" = yes ]] && ! grep -qx 'permitrootlogin yes' <<< "$config"; } ||
         { [[ "$mode" != yes ]] && ! grep -Eq '^permitrootlogin (yes|prohibit-password|without-password)$' <<< "$config"; } ||
         ! grep -Eq "^authenticationmethods (.* )?(any|$method)( .*|$)" <<< "$config"; then
-        echo -e "${RED}${CROSS}${NC} Effective SSH settings do not allow the requested login method. Check Include and Match rules."
+        echo -e "${RED}${CROSS}${NC} Failed to verify the requested login method. Check Include and Match rules."
         echo
         exit 1
     fi
@@ -388,15 +425,10 @@ verify_authentication_settings() {
 #======================
 
 verify_ssh_service() {
-    echo -e "${GREEN}Service Verification${NC}"
-    echo -e "${GREEN}====================${NC}"
-    echo
-
     echo -e "${CYAN}${INFO}${NC} Checking SSH service status..."
-    echo -e "${GRAY}  ${ARROW}${NC} Verifying SSH daemon is running"
     echo -e "${GRAY}  ${ARROW}${NC} Checking service availability"
-    if ! systemctl is-active ssh &> /dev/null; then
-        echo -e "${RED}${CROSS}${NC} SSH service is not running or not installed."
+    if ! systemctl is-active --quiet ssh; then
+        echo -e "${RED}${CROSS}${NC} Failed to find a running SSH service"
         echo
         exit 1
     fi
@@ -406,13 +438,12 @@ verify_ssh_service() {
         [[ ! "$listener_pid" =~ ^[1-9][0-9]*$ ]] ||
         ! listener_title=$(ps -ww -p "$listener_pid" -o args=) ||
         [[ ! "$listener_title" =~ $listener_pattern ]]; then
-        echo -e "${RED}${CROSS}${NC} Cannot verify SSH daemon launch options. A standard ssh.service without -f or -o overrides is required."
+        echo -e "${RED}${CROSS}${NC} Failed to verify SSH daemon launch options. A standard ssh.service without -f or -o overrides is required."
         echo
         exit 1
     fi
     verify_ssh_connection_context || exit 1
-    echo -e "${GRAY}  ${ARROW}${NC} SSH service is active and running"
-    echo -e "${GREEN}${CHECK}${NC} SSH service verification completed!"
+    echo -e "${GREEN}${CHECK}${NC} SSH service verified"
     echo
 }
 
@@ -421,15 +452,11 @@ verify_ssh_service() {
 #=============================
 
 display_key_generation_instructions() {
-    echo -e "${GREEN}Key Generation Instructions${NC}"
-    echo -e "${GREEN}===========================${NC}"
+    echo -e "${CYAN}Create for Windows:${NC}"
+    echo -e "${WHITE}ssh-keygen -t ed25519 -C \"server_name\" -f \"C:\\Users\\your_username\\.ssh\\server_name\"${NC}"
     echo
-
-    echo -e "${CYAN}${INFO}${NC} Generate SSH key on your local machine with one of these commands:"
-    echo -e "${GRAY}  ${ARROW}${NC} Choose appropriate command for your operating system"
-    echo -e "${GRAY}  ${ARROW}${NC} Replace 'server_name' with meaningful identifier"
-    echo -e "${GRAY}  ${ARROW}${NC} Use ed25519 algorithm for enhanced security"
-    echo -e "${GREEN}${CHECK}${NC} Key generation instructions completed!"
+    echo -e "${CYAN}Create for Linux/Mac:${NC}"
+    echo -e "${WHITE}ssh-keygen -t ed25519 -C \"server_name\" -f \"\$HOME/.ssh/server_name\"${NC}"
     echo
 }
 
@@ -438,16 +465,10 @@ display_key_generation_instructions() {
 #=====================
 
 setup_ssh_directory() {
-    echo -e "${GREEN}SSH Directory Setup${NC}"
-    echo -e "${GREEN}===================${NC}"
-    echo
-
     echo -e "${CYAN}${INFO}${NC} Setting up SSH directory structure..."
     echo -e "${GRAY}  ${ARROW}${NC} Creating SSH directory ${BLUE}${SSH_DIR}${NC}"
-    echo -e "${GRAY}  ${ARROW}${NC} Ensuring proper directory structure"
-    check_command mkdir -p "${SSH_DIR}"
-    echo -e "${GRAY}  ${ARROW}${NC} SSH directory created successfully"
-    echo -e "${GREEN}${CHECK}${NC} SSH directory setup completed!"
+    check_command "prepare the SSH directory" mkdir -p "${SSH_DIR}"
+    echo -e "${GREEN}${CHECK}${NC} SSH directory ready"
     echo
 }
 
@@ -455,68 +476,74 @@ setup_ssh_directory() {
 # PUBLIC KEY INPUT
 #==================
 
+get_public_key_fingerprint() {
+    local public_key="$1" label
+    [[ "$public_key" =~ ^(ssh-|ecdsa-|sk-) ]] || return 1
+    label=$(ssh-keygen -lf - 2>/dev/null <<< "$public_key") || return 1
+    awk '{print $2}' <<< "$label"
+}
+
 input_public_key() {
-    echo -e "${GREEN}Public Key Input${NC}"
-    echo -e "${GREEN}================${NC}"
-    echo
+    local installed message
 
-    echo -e "${YELLOW}Create for Windows:${NC}"
-    echo -e "${WHITE}ssh-keygen -t ed25519 -C \"server_name\" -f \"C:\\Users\\your_username\\.ssh\\server_name\"${NC}"
-    echo
-    echo -e "${YELLOW}Create for Linux/Mac:${NC}"
-    echo -e "${WHITE}ssh-keygen -t ed25519 -C \"server_name\" -f \"\$HOME/.ssh/server_name\"${NC}"
-
-    echo
-    echo -ne "${CYAN}Insert public key and press Enter: ${NC}"
-    if ! IFS= LC_ALL=C.UTF-8 read -r -e public_key; then
+    if ! command -v ssh-keygen >/dev/null 2>&1; then
+        echo -e "${RED}${CROSS}${NC} Failed to find ssh-keygen"
         echo
         exit 1
     fi
-    public_key="${public_key#"${public_key%%[![:space:]]*}"}"
-    public_key="${public_key%"${public_key##*[![:space:]]}"}"
-    echo
+    display_key_generation_instructions
+    read_input PUBLIC_KEY "Insert public key and press Enter: "
 
-    printf '%s\n' "$public_key" > "${TRANSACTION_DIR}/key" || exit 1
-    local label fingerprint installed
-    if [[ ! "$public_key" =~ ^(ssh-|ecdsa-|sk-) ]] ||
-        ! label=$(ssh-keygen -lf "${TRANSACTION_DIR}/key" 2>/dev/null); then
-        echo -e "${RED}${CROSS}${NC} Invalid public key."
-        echo
-        exit 1
-    fi
-    fingerprint=$(awk '{print $2}' <<< "$label")
-    for installed in "${ALL_KEY_FINGERPRINTS[@]}"; do
-        if [[ "$installed" = "$fingerprint" ]]; then
-            echo -e "${RED}${CROSS}${NC} This public key is already installed. Use a new key."
-            echo
-            exit 1
+    while true; do
+        if ! PUBLIC_KEY_FINGERPRINT=$(get_public_key_fingerprint "$PUBLIC_KEY"); then
+            message="Invalid public key. Please enter a valid SSH public key."
+        else
+            message=""
+            for installed in "${ALL_KEY_FINGERPRINTS[@]}"; do
+                if [[ "$installed" = "$PUBLIC_KEY_FINGERPRINT" ]]; then
+                    message="This public key is already installed. Use a new key."
+                    break
+                fi
+            done
+            [[ -n "$message" ]] || return 0
         fi
-    done
 
+        echo
+        echo -e "${RED}${CROSS}${NC} $message"
+        echo
+        read_input PUBLIC_KEY "Insert public key and press Enter: "
+    done
+}
+
+#====================
+# PUBLIC KEY ADDITION
+#====================
+
+add_public_key() {
+    local public_key="$1" fingerprint="$2"
     echo -e "${CYAN}${INFO}${NC} Adding public key to authorized keys..."
-    echo -e "${GRAY}  ${ARROW}${NC} Creating authorized_keys file"
-    echo -e "${GRAY}  ${ARROW}${NC} Appending public key to file"
+    echo -e "${GRAY}  ${ARROW}${NC} Writing authorized_keys"
     if [[ -f "$AUTHORIZED_KEYS" ]]; then
-        check_command cp -- "$AUTHORIZED_KEYS" "${TRANSACTION_DIR}/keys.new"
+        check_command "prepare the authorized keys file" cp -- "$AUTHORIZED_KEYS" "${TRANSACTION_DIR}/keys.new"
     fi
     if ! printf '\n%s\n' "$public_key" >> "${TRANSACTION_DIR}/keys.new" ||
         ! replace_file "${TRANSACTION_DIR}/keys.new" "$AUTHORIZED_KEYS"; then
-        echo -e "${RED}${CROSS}${NC} FAILED: Adding public key to ${BLUE}${AUTHORIZED_KEYS}${NC}"
+        echo -e "${RED}${CROSS}${NC} Failed to add public key to ${BLUE}${AUTHORIZED_KEYS}${NC}"
         echo
         exit 1
     fi
+    echo -e "${GRAY}  ${ARROW}${NC} Saving managed SSH key fingerprint"
     if [[ -f "$MANAGED_FINGERPRINTS" ]]; then
-        check_command cp -- "$MANAGED_FINGERPRINTS" "${TRANSACTION_DIR}/managed.new"
+        check_command "prepare the managed fingerprint list" cp -- "$MANAGED_FINGERPRINTS" "${TRANSACTION_DIR}/managed.new"
         printf '\n' >> "${TRANSACTION_DIR}/managed.new" || exit 1
     fi
     if ! printf '%s\n' "$fingerprint" >> "${TRANSACTION_DIR}/managed.new" ||
         ! replace_file "${TRANSACTION_DIR}/managed.new" "$MANAGED_FINGERPRINTS"; then
-        echo -e "${RED}${CROSS}${NC} FAILED: Saving managed SSH key fingerprint"
+        echo -e "${RED}${CROSS}${NC} Failed to save managed SSH key fingerprint"
         echo
         exit 1
     fi
-    echo -e "${GRAY}  ${ARROW}${NC} Public key added successfully"
-    echo -e "${GREEN}${CHECK}${NC} Public key configuration completed!"
+    echo -e "${GREEN}${CHECK}${NC} Public key added"
     echo
 }
 
@@ -525,17 +552,12 @@ input_public_key() {
 #==================
 
 set_file_permissions() {
-    echo -e "${GREEN}File Permissions${NC}"
-    echo -e "${GREEN}================${NC}"
-    echo
-
     echo -e "${CYAN}${INFO}${NC} Setting secure file permissions..."
     echo -e "${GRAY}  ${ARROW}${NC} Setting SSH directory permissions (700)"
+    check_command "set SSH directory permissions" chmod 700 "${SSH_DIR}"
     echo -e "${GRAY}  ${ARROW}${NC} Securing authorized_keys file (600)"
-    check_command chmod 700 "${SSH_DIR}"
-    check_command chmod 600 "${AUTHORIZED_KEYS}"
-    echo -e "${GRAY}  ${ARROW}${NC} File permissions configured securely"
-    echo -e "${GREEN}${CHECK}${NC} File permissions configured!"
+    check_command "set authorized_keys permissions" chmod 600 "${AUTHORIZED_KEYS}"
+    echo -e "${GREEN}${CHECK}${NC} File permissions configured"
     echo
 }
 
@@ -544,18 +566,15 @@ set_file_permissions() {
 #======================
 
 create_configuration_backup() {
-    echo -e "${GREEN}Configuration Backup${NC}"
-    echo -e "${GREEN}====================${NC}"
-    echo
-
-    echo -e "${CYAN}${INFO}${NC} Creating SSH configuration backup..."
-    echo -e "${GRAY}  ${ARROW}${NC} Backing up to ${BLUE}${BACKUP_CONFIG}${NC}"
-    echo -e "${GRAY}  ${ARROW}${NC} Saving original configuration for removal"
-    if [[ ! -f "$BACKUP_CONFIG" ]]; then
-        check_command replace_file "$SSH_CONFIG" "$BACKUP_CONFIG" "$SSH_CONFIG"
+    echo -e "${CYAN}${INFO}${NC} Checking SSH configuration backup..."
+    echo -e "${GRAY}  ${ARROW}${NC} Checking ${BLUE}${BACKUP_CONFIG}${NC}"
+    if [[ -f "$BACKUP_CONFIG" ]]; then
+        echo -e "${GREEN}${CHECK}${NC} Existing SSH configuration backup kept"
+    else
+        echo -e "${GRAY}  ${ARROW}${NC} Saving the original SSH configuration"
+        check_command "create the SSH configuration backup" replace_file "$SSH_CONFIG" "$BACKUP_CONFIG" "$SSH_CONFIG"
+        echo -e "${GREEN}${CHECK}${NC} SSH configuration backup created"
     fi
-    echo -e "${GRAY}  ${ARROW}${NC} Configuration backup created successfully"
-    echo -e "${GREEN}${CHECK}${NC} Configuration backup created!"
     echo
 }
 
@@ -565,9 +584,6 @@ create_configuration_backup() {
 
 update_ssh_configuration() {
     local mode="${1:-no}"
-    echo -e "${GREEN}SSH Configuration Update${NC}"
-    echo -e "${GREEN}========================${NC}"
-    echo
 
     echo -e "${CYAN}${INFO}${NC} Updating SSH configuration parameters..."
     echo -e "${GRAY}  ${ARROW}${NC} Enabling PubkeyAuthentication"
@@ -597,9 +613,8 @@ update_ssh_configuration() {
             /^# END SSH KEY MANAGER$/ { block = 0; next }
             !block' "$SSH_CONFIG"
     } > "${TRANSACTION_DIR}/config.new" || exit 1
-    check_command replace_file "${TRANSACTION_DIR}/config.new" "$SSH_CONFIG"
-    echo -e "${GRAY}  ${ARROW}${NC} SSH security parameters updated"
-    echo -e "${GREEN}${CHECK}${NC} SSH configuration updated!"
+    check_command "update the SSH configuration" replace_file "${TRANSACTION_DIR}/config.new" "$SSH_CONFIG"
+    echo -e "${GREEN}${CHECK}${NC} SSH configuration updated"
     echo
 }
 
@@ -608,20 +623,21 @@ update_ssh_configuration() {
 #==========================
 
 validate_ssh_configuration() {
-    echo -e "${GREEN}Configuration Validation${NC}"
-    echo -e "${GREEN}========================${NC}"
-    echo
+    local mode="$1" result
 
-    echo -e "${CYAN}${INFO}${NC} Validating SSH configuration syntax..."
+    echo -e "${CYAN}${INFO}${NC} Validating SSH configuration..."
     echo -e "${GRAY}  ${ARROW}${NC} Running syntax check"
-    echo -e "${GRAY}  ${ARROW}${NC} Verifying configuration integrity"
-    if ! sshd -t -f "$SSH_CONFIG"; then
-        echo -e "${RED}${CROSS}${NC} SSH config syntax check failed. Reverting changes..."
+    if ! result=$(sshd -t -f "$SSH_CONFIG" 2>&1); then
+        echo -e "${RED}${CROSS}${NC} Failed to validate SSH configuration syntax"
+        if [[ -n "$result" ]]; then
+            printf '%s\n' "$result"
+        fi
         echo
         exit 1
     fi
-    echo -e "${GRAY}  ${ARROW}${NC} Configuration syntax is valid"
-    echo -e "${GREEN}${CHECK}${NC} Configuration syntax validation passed!"
+    echo -e "${GRAY}  ${ARROW}${NC} Checking effective SSH authentication settings"
+    verify_authentication_settings "$mode"
+    echo -e "${GREEN}${CHECK}${NC} SSH configuration validated"
     echo
 }
 
@@ -630,17 +646,12 @@ validate_ssh_configuration() {
 #=================
 
 reload_ssh_service() {
-    echo -e "${GREEN}Service Reload${NC}"
-    echo -e "${GREEN}==============${NC}"
-    echo
-
     echo -e "${CYAN}${INFO}${NC} Reloading SSH service..."
     echo -e "${GRAY}  ${ARROW}${NC} Applying new configuration"
-    echo -e "${GRAY}  ${ARROW}${NC} Reloading SSH daemon"
-    check_command systemctl reload ssh
-    check_command systemctl is-active --quiet ssh
-    echo -e "${GRAY}  ${ARROW}${NC} SSH service reloaded with new settings"
-    echo -e "${GREEN}${CHECK}${NC} SSH service reloaded successfully!"
+    check_command "reload the SSH service" systemctl reload ssh
+    echo -e "${GRAY}  ${ARROW}${NC} Checking service availability"
+    check_command "verify the SSH service after reloading" systemctl is-active --quiet ssh
+    echo -e "${GREEN}${CHECK}${NC} SSH service reloaded"
     echo
 }
 
@@ -650,41 +661,36 @@ reload_ssh_service() {
 
 test_ssh_connection() {
     local method="${1:-key}" success
-    echo -e "${GREEN}Connection Testing${NC}"
-    echo -e "${GREEN}==================${NC}"
+    echo -e "${YELLOW}${WARNING}${NC} Action required"
     echo
 
-    echo -e "${CYAN}${INFO}${NC} Preparing SSH connection test..."
-    echo -e "${GRAY}  ${ARROW}${NC} Keep the current session open"
-    echo -e "${GRAY}  ${ARROW}${NC} Open a new terminal with connection sharing disabled"
+    echo -e "${CYAN}Keep the current session open and run the test in a new terminal.${NC}"
     if [[ "$method" = password ]]; then
-        echo -e "${GRAY}  ${ARROW}${NC} Test password authentication without SSH keys"
+        echo -e "${CYAN}Test password authentication without SSH keys.${NC}"
+        echo
         echo -e "${WHITE}ssh -F none -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ControlPath=none -p <port> root@<server>${NC}"
     else
-        echo -e "${GRAY}  ${ARROW}${NC} Use only the new key; disable SSH agent and password fallback"
+        echo -e "${CYAN}Test authentication using only the new private key.${NC}"
+        echo
         echo -e "${WHITE}ssh -F none -o IdentityFile=\"<private-key-path>\" -o CertificateFile=none -o IdentityAgent=none -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -o ControlPath=none -p <port> root@<server>${NC}"
     fi
-    echo -e "${GREEN}${CHECK}${NC} SSH connection test prepared successfully!"
     echo
+
     while true; do
-        echo -ne "${CYAN}Connection successful? (y/n): ${NC}"
-        if ! IFS= LC_ALL=C.UTF-8 read -r -e success; then
-            echo
-            exit 1
-        fi
-        success="${success#"${success%%[![:space:]]*}"}"
-        success="${success%"${success##*[![:space:]]}"}"
+        read_input success "Connection successful? (y/n): " "$YELLOW"
         case "$success" in
-            y|Y) break ;;
+            y|Y)
+                break
+                ;;
             n|N)
                 echo
-                echo -e "${RED}${CROSS}${NC} Connection failed. Reverting changes..."
+                echo -e "${RED}${CROSS}${NC} Failed to confirm SSH connection. Reverting changes..."
                 echo
                 exit 1
                 ;;
             *)
                 echo
-                echo -e "${YELLOW}${WARNING}${NC} Invalid answer. Enter y or n."
+                echo -e "${RED}${CROSS}${NC} Invalid answer. Enter y or n."
                 echo
                 ;;
         esac
@@ -699,7 +705,7 @@ test_ssh_connection() {
 
 display_completion_info() {
     echo -e "${PURPLE}=========================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Installation complete!"
+    echo -e "${GREEN}${CHECK}${NC} Installation complete"
     echo -e "${PURPLE}=========================${NC}"
     echo
 }
@@ -709,21 +715,27 @@ display_completion_info() {
 #======================
 
 install_ssh_key() {
+    if [[ -z "$SELECTED_KEY" ]]; then
+        show_scenario_title "SSH Key Installation"
+    fi
+    input_public_key
+    echo
+
+    show_phase_heading "Preparing SSH key setup"
     verify_ssh_service
-    display_key_generation_instructions
     setup_ssh_directory
     begin_transaction
-    input_public_key
+    add_public_key "$PUBLIC_KEY" "$PUBLIC_KEY_FINGERPRINT"
     set_file_permissions
     create_configuration_backup
     update_ssh_configuration prepare
-    validate_ssh_configuration
-    verify_authentication_settings prepare
+    validate_ssh_configuration prepare
     reload_ssh_service
     test_ssh_connection
+
+    show_phase_heading "Applying SSH key configuration"
     update_ssh_configuration
-    validate_ssh_configuration
-    verify_authentication_settings no
+    validate_ssh_configuration no
     reload_ssh_service
     if [[ -n "$SELECTED_KEY" ]]; then
         remove_selected_key
@@ -737,6 +749,7 @@ install_ssh_key() {
 #================
 
 update_ssh_key() {
+    show_scenario_title "SSH Key Update"
     select_ssh_key update || return 0
     install_ssh_key
 }
@@ -746,56 +759,33 @@ update_ssh_key() {
 #=================
 
 remove_ssh_key() {
-    echo -e "${GREEN}SSH Key Removal${NC}"
-    echo -e "${GREEN}===============${NC}"
-    echo
-    echo -e "${CYAN}${INFO}${NC} Preparing SSH key removal..."
-    echo -e "${GRAY}  ${ARROW}${NC} Using the installed SSH key list"
-    echo -e "${GRAY}  ${ARROW}${NC} Keeping unselected keys unchanged"
-    echo -e "${GRAY}  ${ARROW}${NC} Preparing key selection"
-    echo -e "${GREEN}${CHECK}${NC} SSH key removal preparation completed successfully!"
-    echo
-
-    select_ssh_key remove || return 0
-    echo -e "${YELLOW}${WARNING}${NC} This will enable root password login and remove only the selected key. The key will be kept until you confirm a new password login."
-    echo
-    echo -ne "${YELLOW}Are you sure? (y/n): ${NC}"
     local confirm
-    if ! IFS= LC_ALL=C.UTF-8 read -r -e confirm; then
-        echo
-        exit 1
-    fi
-    confirm="${confirm#"${confirm%%[![:space:]]*}"}"
-    confirm="${confirm%"${confirm##*[![:space:]]}"}"
+    show_scenario_title "SSH Key Removal"
+    select_ssh_key remove || return 0
+    read_input confirm "Enable root password login and remove key ${SELECTED_FINGERPRINT}? (y/n): " "$YELLOW"
     echo
     if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-        echo -e "${YELLOW}${WARNING}${NC} Cancelled"
+        echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
         echo
         return 0
     fi
 
+    show_phase_heading "Preparing SSH key removal"
     verify_ssh_service
     begin_transaction
     create_configuration_backup
 
     update_ssh_configuration yes
-    validate_ssh_configuration
-    verify_authentication_settings yes
+    validate_ssh_configuration yes
     reload_ssh_service
     test_ssh_connection password
 
-    echo -e "${GREEN}Public Key Removal${NC}"
-    echo -e "${GREEN}==================${NC}"
-    echo
-    echo -e "${CYAN}${INFO}${NC} Removing SSH key setup..."
-    echo -e "${GRAY}  ${ARROW}${NC} Removing the selected key and preserving all other keys"
+    show_phase_heading "Removing SSH key"
     remove_selected_key
     finish_transaction
-    echo -e "${GREEN}${CHECK}${NC} SSH key setup removed!"
-    echo
 
     echo -e "${PURPLE}====================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Removal complete!"
+    echo -e "${GREEN}${CHECK}${NC} Removal complete"
     echo -e "${PURPLE}====================${NC}"
     echo
 }
@@ -823,7 +813,6 @@ show_main_menu() {
         echo -e "${YELLOW}2.${NC} Exit"
     fi
     echo
-    echo -ne "${CYAN}Enter your choice: ${NC}"
 }
 
 #==================
@@ -852,10 +841,7 @@ main() {
 
     show_main_menu
     local choice
-    if ! LC_ALL=C.UTF-8 read -r -e choice; then
-        echo
-        exit 1
-    fi
+    read_input choice "Enter your choice: "
     echo
     case "$choice" in
         1)
@@ -877,6 +863,7 @@ main() {
                 return
             fi
             echo -e "${RED}${CROSS}${NC} Invalid option. Please enter 1-2."
+            echo
             exit 1
             ;;
         4)
@@ -886,6 +873,7 @@ main() {
                 return 0
             fi
             echo -e "${RED}${CROSS}${NC} Invalid option. Please enter 1-2."
+            echo
             exit 1
             ;;
         *)
