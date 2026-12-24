@@ -24,12 +24,8 @@ readonly ARROW="→"
 
 # Global variables
 SSH_CONFIG="/etc/ssh/sshd_config"
-SSH_DIR="$HOME/.ssh"
-AUTHORIZED_KEYS="${SSH_DIR}/authorized_keys"
-STATE_DIR="${SSH_DIR}/ssh-key-manager"
-BACKUP_CONFIG="${STATE_DIR}/sshd_config.bak"
-MANAGED_FINGERPRINTS="${STATE_DIR}/managed_fingerprints"
 TRANSACTION_DIR=""
+REPLACEMENT_FILE=""
 KEY_LINES=()
 KEY_LABELS=()
 ALL_KEY_LINES=()
@@ -47,6 +43,74 @@ check_command() {
     fi
 }
 
+check_safe_path() {
+    local path="$1" type="$2" owner mode
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
+        return 0
+    fi
+    if [[ -L "$path" ]] ||
+        { [[ "$type" = directory ]] && [[ ! -d "$path" ]]; } ||
+        { [[ "$type" = file ]] && [[ ! -f "$path" ]]; } ||
+        ! read -r owner mode < <(stat -c '%u %a' -- "$path") ||
+        [[ "$owner" != 0 ]] || (( 8#$mode & 0022 )); then
+        echo -e "${RED}${CROSS}${NC} Unsafe SSH path: ${BLUE}${path}${NC}"
+        echo
+        exit 1
+    fi
+}
+
+initialize_ssh_paths() {
+    local root_record uid
+    if ! root_record=$(getent passwd root) ||
+        ! IFS=: read -r _ _ uid _ _ ROOT_HOME _ <<< "$root_record" ||
+        [[ "$uid" != 0 || "$ROOT_HOME" != /* || ! -d "$ROOT_HOME" ]]; then
+        echo -e "${RED}${CROSS}${NC} Failed to determine the root home directory."
+        echo
+        exit 1
+    fi
+    SSH_DIR="${ROOT_HOME}/.ssh"
+    AUTHORIZED_KEYS="${SSH_DIR}/authorized_keys"
+    STATE_DIR="${SSH_DIR}/ssh-key-manager"
+    BACKUP_CONFIG="${STATE_DIR}/sshd_config.bak"
+    MANAGED_FINGERPRINTS="${STATE_DIR}/managed_fingerprints"
+    LEGACY_KEY="${STATE_DIR}/public_key"
+
+    check_safe_path "$ROOT_HOME" directory
+    check_safe_path "$SSH_DIR" directory
+    check_safe_path "$STATE_DIR" directory
+    check_safe_path "${SSH_CONFIG%/*}" directory
+    check_safe_path "$SSH_CONFIG" file
+    check_safe_path "$AUTHORIZED_KEYS" file
+    check_safe_path "$BACKUP_CONFIG" file
+    check_safe_path "$MANAGED_FINGERPRINTS" file
+    check_safe_path "$LEGACY_KEY" file
+}
+
+replace_file() {
+    local source="$1" destination="$2" metadata="${3:-$2}"
+    REPLACEMENT_FILE=$(mktemp "${destination}.ssh-key-manager.XXXXXX") || return 1
+    if cp -- "$source" "$REPLACEMENT_FILE" &&
+        { [[ ! -f "$metadata" ]] ||
+            { chown --reference="$metadata" "$REPLACEMENT_FILE" &&
+                chmod --reference="$metadata" "$REPLACEMENT_FILE"; }; } &&
+        mv -fT -- "$REPLACEMENT_FILE" "$destination"; then
+        REPLACEMENT_FILE=""
+        return 0
+    fi
+    rm -f -- "$REPLACEMENT_FILE"
+    REPLACEMENT_FILE=""
+    return 1
+}
+
+restore_file() {
+    local backup="$1" destination="$2"
+    if [[ -f "$backup" ]]; then
+        replace_file "$backup" "$destination" "$backup"
+    else
+        rm -f -- "$destination"
+    fi
+}
+
 begin_transaction() {
     check_command mkdir -p "${STATE_DIR}"
     check_command chmod 700 "${STATE_DIR}"
@@ -58,38 +122,62 @@ begin_transaction() {
     if [[ -f "$MANAGED_FINGERPRINTS" ]]; then
         check_command cp -p "$MANAGED_FINGERPRINTS" "${TRANSACTION_DIR}/managed_fingerprints"
     fi
+    if [[ -f "$LEGACY_KEY" ]]; then
+        check_command cp -p "$LEGACY_KEY" "${TRANSACTION_DIR}/public_key"
+    fi
+    SSH_DIR_MODE=$(stat -c '%a' -- "$SSH_DIR") || exit 1
     trap rollback_transaction EXIT
     trap 'exit 1' HUP INT TERM
 }
 
 finish_transaction() {
-    trap - EXIT HUP INT TERM
-    check_command rm -f -- "${TRANSACTION_DIR}/sshd_config" "${TRANSACTION_DIR}/authorized_keys" \
+    trap '' HUP INT TERM
+    trap - EXIT
+    if ! rm -f -- "${TRANSACTION_DIR}/sshd_config" "${TRANSACTION_DIR}/authorized_keys" \
         "${TRANSACTION_DIR}/config.new" "${TRANSACTION_DIR}/key" "${TRANSACTION_DIR}/keys.new" \
-        "${TRANSACTION_DIR}/managed_fingerprints" "${TRANSACTION_DIR}/managed.new"
-    check_command rmdir "${TRANSACTION_DIR}"
+        "${TRANSACTION_DIR}/managed_fingerprints" "${TRANSACTION_DIR}/managed.new" \
+        "${TRANSACTION_DIR}/public_key" || ! rmdir "$TRANSACTION_DIR"; then
+        echo -e "${YELLOW}${WARNING}${NC} Operation files remain in ${BLUE}${TRANSACTION_DIR}${NC}"
+        echo
+    fi
     TRANSACTION_DIR=""
+    trap - HUP INT TERM
 }
 
 rollback_transaction() {
     local result=$?
-    trap - EXIT HUP INT TERM
-    if ! cp -p "${TRANSACTION_DIR}/sshd_config" "$SSH_CONFIG"; then
-        echo -e "${RED}${CROSS}${NC} Restore failed. Backup saved in ${BLUE}${TRANSACTION_DIR}${NC}"
-        exit 1
+    local restored=true config_restored=true file destination
+    trap '' HUP INT TERM
+    trap - EXIT
+    if [[ -n "$REPLACEMENT_FILE" ]]; then
+        rm -f -- "$REPLACEMENT_FILE"
+        REPLACEMENT_FILE=""
     fi
-    if [[ -f "${TRANSACTION_DIR}/authorized_keys" ]]; then
-        cp -p "${TRANSACTION_DIR}/authorized_keys" "$AUTHORIZED_KEYS" || exit 1
-    else
-        rm -f -- "$AUTHORIZED_KEYS" || exit 1
+    if [[ ! -f "${TRANSACTION_DIR}/sshd_config" ]] ||
+        ! restore_file "${TRANSACTION_DIR}/sshd_config" "$SSH_CONFIG"; then
+        echo -e "${RED}${CROSS}${NC} Failed to restore ${BLUE}${SSH_CONFIG}${NC}"
+        config_restored=false
+        restored=false
     fi
-    if [[ -f "${TRANSACTION_DIR}/managed_fingerprints" ]]; then
-        cp -p "${TRANSACTION_DIR}/managed_fingerprints" "$MANAGED_FINGERPRINTS" || exit 1
-    else
-        rm -f -- "$MANAGED_FINGERPRINTS" || exit 1
+    for destination in "$AUTHORIZED_KEYS" "$MANAGED_FINGERPRINTS" "$LEGACY_KEY"; do
+        file="${TRANSACTION_DIR}/${destination##*/}"
+        if ! restore_file "$file" "$destination"; then
+            echo -e "${RED}${CROSS}${NC} Failed to restore ${BLUE}${destination}${NC}"
+            restored=false
+        fi
+    done
+    if ! chmod "$SSH_DIR_MODE" "$SSH_DIR"; then
+        echo -e "${RED}${CROSS}${NC} Failed to restore SSH directory permissions."
+        restored=false
     fi
-    if ! sshd -t -f "$SSH_CONFIG" || ! systemctl reload ssh; then
-        echo -e "${RED}${CROSS}${NC} SSH reload failed. Backup saved in ${BLUE}${TRANSACTION_DIR}${NC}"
+    if [[ "$config_restored" = true ]] &&
+        { ! sshd -t -f "$SSH_CONFIG" || ! systemctl reload ssh || ! systemctl is-active --quiet ssh; }; then
+        echo -e "${RED}${CROSS}${NC} SSH reload failed."
+        restored=false
+    fi
+    if [[ "$restored" = false ]]; then
+        echo -e "${RED}${CROSS}${NC} Restore incomplete. Backup saved in ${BLUE}${TRANSACTION_DIR}${NC}"
+        echo
         exit 1
     fi
     finish_transaction
@@ -104,26 +192,31 @@ load_ssh_keys() {
     KEY_LABELS=()
     ALL_KEY_LINES=()
     ALL_KEY_FINGERPRINTS=()
+    LEGACY_FINGERPRINT=""
     [[ -f "$AUTHORIZED_KEYS" ]] || return 0
-    local line label key_file fingerprint legacy_label legacy_fingerprint=""
-    if [[ -s "${STATE_DIR}/public_key" ]] && legacy_label=$(ssh-keygen -lf "${STATE_DIR}/public_key" 2>/dev/null); then
-        legacy_fingerprint=$(awk '{print $2}' <<< "$legacy_label")
+    local line label key_file fingerprint legacy_label
+    local -A managed_seen=()
+    if [[ -s "$LEGACY_KEY" ]] && legacy_label=$(ssh-keygen -lf "$LEGACY_KEY" 2>/dev/null); then
+        LEGACY_FINGERPRINT=$(awk '{print $2}' <<< "$legacy_label")
     fi
     key_file=$(mktemp) || exit 1
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
-        printf '%s\n' "$line" > "$key_file"
+        printf '%s\n' "$line" > "$key_file" || exit 1
         if label=$(ssh-keygen -lf "$key_file" 2>/dev/null); then
             fingerprint=$(awk '{print $2}' <<< "$label")
             ALL_KEY_LINES+=("$line")
             ALL_KEY_FINGERPRINTS+=("$fingerprint")
-            if [[ "$fingerprint" = "$legacy_fingerprint" ]] ||
+            if [[ "$fingerprint" = "$LEGACY_FINGERPRINT" ]] ||
                 { [[ -f "$MANAGED_FINGERPRINTS" ]] && grep -Fxq -- "$fingerprint" "$MANAGED_FINGERPRINTS"; }; then
-                KEY_LINES+=("$line")
-                KEY_LABELS+=("$label")
+                if [[ -z "${managed_seen[$fingerprint]}" ]]; then
+                    managed_seen[$fingerprint]=true
+                    KEY_LINES+=("$line")
+                    KEY_LABELS+=("$label")
+                fi
             fi
         fi
-    done < "$AUTHORIZED_KEYS"
+    done < "$AUTHORIZED_KEYS" || exit 1
     check_command rm -- "$key_file"
 }
 
@@ -144,7 +237,10 @@ select_ssh_key() {
     done
     echo
     echo -ne "${CYAN}Enter key number: ${NC}"
-    LC_ALL=C.UTF-8 read -r -e selection
+    if ! LC_ALL=C.UTF-8 read -r -e selection; then
+        echo
+        exit 1
+    fi
     if [[ ! "$selection" =~ ^[1-9][0-9]*$ || ${#selection} -gt 6 ]] || (( selection > ${#KEY_LINES[@]} )); then
         echo -e "${RED}${CROSS}${NC} Invalid key number."
         echo
@@ -157,6 +253,7 @@ select_ssh_key() {
 
 remove_selected_key() {
     local i
+    load_ssh_keys
     : > "${TRANSACTION_DIR}/key" || exit 1
     for i in "${!ALL_KEY_FINGERPRINTS[@]}"; do
         if [[ "${ALL_KEY_FINGERPRINTS[$i]}" = "$SELECTED_FINGERPRINT" ]]; then
@@ -169,21 +266,73 @@ remove_selected_key() {
         exit 1
     fi
     check_command awk 'NR == FNR { keys[$0] = 1; next } !($0 in keys)' \
-        "${TRANSACTION_DIR}/key" "$AUTHORIZED_KEYS" > "${TRANSACTION_DIR}/keys.new"
-    check_command cp "${TRANSACTION_DIR}/keys.new" "$AUTHORIZED_KEYS"
+        "${TRANSACTION_DIR}/key" "$AUTHORIZED_KEYS" > "${TRANSACTION_DIR}/keys.new" || exit 1
+    check_command replace_file "${TRANSACTION_DIR}/keys.new" "$AUTHORIZED_KEYS"
     if [[ -f "$MANAGED_FINGERPRINTS" ]]; then
         check_command awk -v fingerprint="$SELECTED_FINGERPRINT" '$0 != fingerprint' \
-            "$MANAGED_FINGERPRINTS" > "${TRANSACTION_DIR}/managed.new"
-        check_command cp "${TRANSACTION_DIR}/managed.new" "$MANAGED_FINGERPRINTS"
+            "$MANAGED_FINGERPRINTS" > "${TRANSACTION_DIR}/managed.new" || exit 1
+        check_command replace_file "${TRANSACTION_DIR}/managed.new" "$MANAGED_FINGERPRINTS"
+    fi
+    if [[ "$SELECTED_FINGERPRINT" = "$LEGACY_FINGERPRINT" ]]; then
+        check_command rm -f -- "$LEGACY_KEY"
     fi
 }
 
+verify_ssh_connection_context() {
+    local client_ip client_port server_ip server_port extra trace
+    if [[ -n "$SSH_CONNECTION" ]]; then
+        if [[ "$SSH_CONNECTION" != *$'\n'* ]] &&
+            read -r client_ip client_port server_ip server_port extra <<< "$SSH_CONNECTION" &&
+            [[ "$client_ip" =~ ^[0-9a-fA-F:.]+(%[[:alnum:]_.-]+)?$ &&
+                "$server_ip" =~ ^[0-9a-fA-F:.]+(%[[:alnum:]_.-]+)?$ &&
+                "$client_port" =~ ^[0-9]{1,5}$ && "$server_port" =~ ^[0-9]{1,5}$ && -z "$extra" ]] &&
+            (( 10#$client_port > 0 && 10#$client_port <= 65535 &&
+                10#$server_port > 0 && 10#$server_port <= 65535 )); then
+            return 0
+        fi
+    elif trace=$(sshd -ddd -T -f "$SSH_CONFIG" -C user=root 2>&1 >/dev/null) &&
+        awk -v quote="'" '
+            /^debug2: parse_server_config_depth: config / { parsed = 1 }
+            /^debug3: checking syntax for / {
+                sub(/\r$/, "")
+                prefix = "debug3: checking syntax for " quote "Match "
+                if (index($0, prefix) != 1 || length($0) >= 900 ||
+                    substr($0, length($0), 1) != quote) {
+                    unsafe = 1
+                    next
+                }
+                condition = tolower(substr($0, length(prefix) + 1, length($0) - length(prefix) - 1))
+                if (condition ~ /^all([ \t]+#.*|[ \t]*)$/) next
+                while (match(condition, /^[ \t]*(user|group)[ \t=]+("[^"]*"|[^" \t=]+)[ \t]*/)) {
+                    condition = substr(condition, RLENGTH + 1)
+                }
+                if (condition !~ /^[ \t]*(#.*)?$/) unsafe = 1
+            }
+            END { exit !parsed || unsafe }
+        ' <<< "$trace"; then
+        return 0
+    fi
+    echo -e "${RED}${CROSS}${NC} Cannot verify SSH connection context. A complete SSH_CONNECTION is required for connection-dependent Match rules." >&2
+    echo >&2
+    return 1
+}
+
 effective_ssh_configuration() {
-    local client_ip client_port server_ip server_port
+    verify_ssh_connection_context || return 1
+    local client_ip client_port server_ip server_port client_host config resolved_host
     local context=(user=root)
     if [[ -n "$SSH_CONNECTION" ]]; then
-        read -r client_ip client_port server_ip server_port <<< "$SSH_CONNECTION"
-        context+=("addr=$client_ip" "host=$client_ip" "laddr=$server_ip" "lport=$server_port")
+        read -r client_ip client_port server_ip server_port <<< "$SSH_CONNECTION" || return 1
+        client_host="$client_ip"
+        config=$(sshd -T -f "$SSH_CONFIG") || return 1
+        if grep -qx 'usedns yes' <<< "$config"; then
+            resolved_host=$(getent hosts "$client_ip" | awk 'NR == 1 {print $2}')
+            if [[ -n "$resolved_host" ]] && getent ahosts "$resolved_host" |
+                awk -v ip="$client_ip" '$1 == ip {found = 1} END {exit !found}'; then
+                client_host="${resolved_host,,}"
+            fi
+        fi
+        context+=("addr=$client_ip" "host=$client_host" "laddr=$server_ip" "lport=$server_port")
     fi
     local args=() item
     for item in "${context[@]}"; do
@@ -192,16 +341,42 @@ effective_ssh_configuration() {
     sshd -T -f "$SSH_CONFIG" "${args[@]}"
 }
 
+verify_authorized_keys_path() {
+    local config="$1" key_path resolved_path authorized_path
+    local paths=()
+    authorized_path=$(realpath -m -- "$AUTHORIZED_KEYS") || exit 1
+    read -r -a paths <<< "$(awk '$1 == "authorizedkeysfile" {$1 = ""; print}' <<< "$config")"
+    for key_path in "${paths[@]}"; do
+        key_path="${key_path//%h/$ROOT_HOME}"
+        key_path="${key_path//%u/root}"
+        key_path="${key_path//%U/0}"
+        key_path="${key_path//%%/%}"
+        [[ "$key_path" = /* ]] || key_path="${ROOT_HOME}/${key_path}"
+        if resolved_path=$(realpath -m -- "$key_path") && [[ "$resolved_path" = "$authorized_path" ]]; then
+            return 0
+        fi
+    done
+    echo -e "${RED}${CROSS}${NC} Effective AuthorizedKeysFile does not include ${BLUE}${AUTHORIZED_KEYS}${NC}."
+    echo
+    exit 1
+}
+
 verify_authentication_settings() {
     local mode="$1" config method=publickey
     [[ "$mode" != yes ]] || method=password
-    config=$(effective_ssh_configuration) || exit 1
+    if ! config=$(effective_ssh_configuration); then
+        echo -e "${RED}${CROSS}${NC} Failed to determine effective SSH settings. Check the connection context and Match rules."
+        echo
+        exit 1
+    fi
+    verify_authorized_keys_path "$config"
     if ! grep -qx 'pubkeyauthentication yes' <<< "$config" ||
-        ! grep -qx "passwordauthentication $mode" <<< "$config" ||
-        ! grep -qx 'kbdinteractiveauthentication no' <<< "$config" ||
+        { [[ "$mode" != prepare ]] &&
+            { ! grep -qx "passwordauthentication $mode" <<< "$config" ||
+                ! grep -qx 'kbdinteractiveauthentication no' <<< "$config"; }; } ||
         { [[ "$mode" = yes ]] && ! grep -qx 'permitrootlogin yes' <<< "$config"; } ||
-        { [[ "$mode" = no ]] && ! grep -Eq '^permitrootlogin (yes|prohibit-password|without-password)$' <<< "$config"; } ||
-        ! grep -Eq "^authenticationmethods (any|$method)$" <<< "$config"; then
+        { [[ "$mode" != yes ]] && ! grep -Eq '^permitrootlogin (yes|prohibit-password|without-password)$' <<< "$config"; } ||
+        ! grep -Eq "^authenticationmethods (.* )?(any|$method)( .*|$)" <<< "$config"; then
         echo -e "${RED}${CROSS}${NC} Effective SSH settings do not allow the requested login method. Check Include and Match rules."
         echo
         exit 1
@@ -225,6 +400,17 @@ verify_ssh_service() {
         echo
         exit 1
     fi
+    local listener_pid listener_title
+    local listener_pattern='^sshd: /usr/sbin/sshd( -[46Deqr]+| -p ?[0-9]+)* \[listener\] [0-9]+ of [0-9]+-[0-9]+ startups$'
+    if ! listener_pid=$(systemctl show -p MainPID --value ssh) ||
+        [[ ! "$listener_pid" =~ ^[1-9][0-9]*$ ]] ||
+        ! listener_title=$(ps -ww -p "$listener_pid" -o args=) ||
+        [[ ! "$listener_title" =~ $listener_pattern ]]; then
+        echo -e "${RED}${CROSS}${NC} Cannot verify SSH daemon launch options. A standard ssh.service without -f or -o overrides is required."
+        echo
+        exit 1
+    fi
+    verify_ssh_connection_context || exit 1
     echo -e "${GRAY}  ${ARROW}${NC} SSH service is active and running"
     echo -e "${GREEN}${CHECK}${NC} SSH service verification completed!"
     echo
@@ -282,7 +468,10 @@ input_public_key() {
 
     echo
     echo -ne "${CYAN}Insert public key and press Enter: ${NC}"
-    IFS= LC_ALL=C.UTF-8 read -r -e public_key
+    if ! IFS= LC_ALL=C.UTF-8 read -r -e public_key; then
+        echo
+        exit 1
+    fi
     public_key="${public_key#"${public_key%%[![:space:]]*}"}"
     public_key="${public_key%"${public_key##*[![:space:]]}"}"
     echo
@@ -307,12 +496,21 @@ input_public_key() {
     echo -e "${CYAN}${INFO}${NC} Adding public key to authorized keys..."
     echo -e "${GRAY}  ${ARROW}${NC} Creating authorized_keys file"
     echo -e "${GRAY}  ${ARROW}${NC} Appending public key to file"
-    if ! printf '\n%s\n' "$public_key" >> "${AUTHORIZED_KEYS}"; then
+    if [[ -f "$AUTHORIZED_KEYS" ]]; then
+        check_command cp -- "$AUTHORIZED_KEYS" "${TRANSACTION_DIR}/keys.new"
+    fi
+    if ! printf '\n%s\n' "$public_key" >> "${TRANSACTION_DIR}/keys.new" ||
+        ! replace_file "${TRANSACTION_DIR}/keys.new" "$AUTHORIZED_KEYS"; then
         echo -e "${RED}${CROSS}${NC} FAILED: Adding public key to ${BLUE}${AUTHORIZED_KEYS}${NC}"
         echo
         exit 1
     fi
-    if ! printf '%s\n' "$fingerprint" >> "$MANAGED_FINGERPRINTS"; then
+    if [[ -f "$MANAGED_FINGERPRINTS" ]]; then
+        check_command cp -- "$MANAGED_FINGERPRINTS" "${TRANSACTION_DIR}/managed.new"
+        printf '\n' >> "${TRANSACTION_DIR}/managed.new" || exit 1
+    fi
+    if ! printf '%s\n' "$fingerprint" >> "${TRANSACTION_DIR}/managed.new" ||
+        ! replace_file "${TRANSACTION_DIR}/managed.new" "$MANAGED_FINGERPRINTS"; then
         echo -e "${RED}${CROSS}${NC} FAILED: Saving managed SSH key fingerprint"
         echo
         exit 1
@@ -354,7 +552,7 @@ create_configuration_backup() {
     echo -e "${GRAY}  ${ARROW}${NC} Backing up to ${BLUE}${BACKUP_CONFIG}${NC}"
     echo -e "${GRAY}  ${ARROW}${NC} Saving original configuration for removal"
     if [[ ! -f "$BACKUP_CONFIG" ]]; then
-        check_command cp -p "${SSH_CONFIG}" "${BACKUP_CONFIG}"
+        check_command replace_file "$SSH_CONFIG" "$BACKUP_CONFIG" "$SSH_CONFIG"
     fi
     echo -e "${GRAY}  ${ARROW}${NC} Configuration backup created successfully"
     echo -e "${GREEN}${CHECK}${NC} Configuration backup created!"
@@ -375,24 +573,31 @@ update_ssh_configuration() {
     echo -e "${GRAY}  ${ARROW}${NC} Enabling PubkeyAuthentication"
     echo -e "${GRAY}  ${ARROW}${NC} Preserving provider configuration and Include files"
     {
-        echo '# BEGIN SSH KEY MANAGER'
-        echo 'PubkeyAuthentication yes'
-        if [[ "$mode" = prepare ]]; then
-            # Keep the previous authentication settings until the new key is tested.
-            awk '/^# BEGIN SSH KEY MANAGER$/ { block = 1; next }
-                /^# END SSH KEY MANAGER$/ { block = 0; next }
-                block && $1 != "PubkeyAuthentication"' "$SSH_CONFIG"
-        else
-            echo "PasswordAuthentication $mode"
-            echo 'KbdInteractiveAuthentication no'
-            [[ "$mode" != yes ]] || echo 'PermitRootLogin yes'
+        echo '# BEGIN SSH KEY MANAGER' || exit 1
+        echo 'PubkeyAuthentication yes' || exit 1
+        if [[ "$mode" != prepare ]]; then
+            echo "PasswordAuthentication $mode" || exit 1
+            echo 'KbdInteractiveAuthentication no' || exit 1
+            if [[ "$mode" = yes ]]; then
+                echo 'PermitRootLogin yes' || exit 1
+            fi
         fi
-        echo '# END SSH KEY MANAGER'
+        awk -v mode="$mode" '/^# BEGIN SSH KEY MANAGER$/ { block = 1; next }
+            /^# END SSH KEY MANAGER$/ { block = 0; next }
+            block {
+                parameter = tolower($1)
+                if (parameter == "pubkeyauthentication") next
+                if (mode != "prepare" && (parameter == "passwordauthentication" ||
+                    parameter == "kbdinteractiveauthentication" || parameter == "challengeresponseauthentication")) next
+                if (mode == "yes" && parameter == "permitrootlogin") next
+                print
+            }' "$SSH_CONFIG" || exit 1
+        echo '# END SSH KEY MANAGER' || exit 1
         awk '/^# BEGIN SSH KEY MANAGER$/ { block = 1; next }
             /^# END SSH KEY MANAGER$/ { block = 0; next }
             !block' "$SSH_CONFIG"
     } > "${TRANSACTION_DIR}/config.new" || exit 1
-    check_command cp "${TRANSACTION_DIR}/config.new" "$SSH_CONFIG"
+    check_command replace_file "${TRANSACTION_DIR}/config.new" "$SSH_CONFIG"
     echo -e "${GRAY}  ${ARROW}${NC} SSH security parameters updated"
     echo -e "${GREEN}${CHECK}${NC} SSH configuration updated!"
     echo
@@ -454,8 +659,10 @@ test_ssh_connection() {
     echo -e "${GRAY}  ${ARROW}${NC} Open a new terminal with connection sharing disabled"
     if [[ "$method" = password ]]; then
         echo -e "${GRAY}  ${ARROW}${NC} Test password authentication without SSH keys"
+        echo -e "${WHITE}ssh -F none -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ControlPath=none -p <port> root@<server>${NC}"
     else
         echo -e "${GRAY}  ${ARROW}${NC} Use only the new key; disable SSH agent and password fallback"
+        echo -e "${WHITE}ssh -F none -o IdentityFile=\"<private-key-path>\" -o CertificateFile=none -o IdentityAgent=none -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -o ControlPath=none -p <port> root@<server>${NC}"
     fi
     echo -e "${GREEN}${CHECK}${NC} SSH connection test prepared successfully!"
     echo
@@ -465,6 +672,8 @@ test_ssh_connection() {
             echo
             exit 1
         fi
+        success="${success#"${success%%[![:space:]]*}"}"
+        success="${success%"${success##*[![:space:]]}"}"
         case "$success" in
             y|Y) break ;;
             n|N)
@@ -509,6 +718,7 @@ install_ssh_key() {
     create_configuration_backup
     update_ssh_configuration prepare
     validate_ssh_configuration
+    verify_authentication_settings prepare
     reload_ssh_service
     test_ssh_connection
     update_ssh_configuration
@@ -551,7 +761,12 @@ remove_ssh_key() {
     echo
     echo -ne "${YELLOW}Are you sure? (y/n): ${NC}"
     local confirm
-    LC_ALL=C.UTF-8 read -r -e confirm
+    if ! IFS= LC_ALL=C.UTF-8 read -r -e confirm; then
+        echo
+        exit 1
+    fi
+    confirm="${confirm#"${confirm%%[![:space:]]*}"}"
+    confirm="${confirm%"${confirm##*[![:space:]]}"}"
     echo
     if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
         echo -e "${YELLOW}${WARNING}${NC} Cancelled"
@@ -616,7 +831,11 @@ show_main_menu() {
 #==================
 
 main() {
-    exec < /dev/tty
+    if ! exec < /dev/tty; then
+        echo -e "${RED}${CROSS}${NC} An interactive terminal is required."
+        echo
+        exit 1
+    fi
     if [[ $EUID -ne 0 ]]; then
         echo -e "${RED}${CROSS}${NC} Script must be run as root."
         echo
@@ -629,10 +848,14 @@ main() {
         echo
         exit 1
     fi
+    initialize_ssh_paths
 
     show_main_menu
     local choice
-    LC_ALL=C.UTF-8 read -r -e choice
+    if ! LC_ALL=C.UTF-8 read -r -e choice; then
+        echo
+        exit 1
+    fi
     echo
     case "$choice" in
         1)
