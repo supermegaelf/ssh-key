@@ -4,7 +4,6 @@
 # SSH KEY MANAGER
 #=================
 
-# Color constants
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
 readonly YELLOW='\033[1;33m'
@@ -15,14 +14,12 @@ readonly WHITE='\033[1;37m'
 readonly GRAY='\033[0;90m'
 readonly NC='\033[0m'
 
-# Status symbols
 readonly CHECK="✓"
 readonly CROSS="✗"
 readonly WARNING="!"
 readonly INFO="*"
 readonly ARROW="→"
 
-# Global variables
 SSH_CONFIG="/etc/ssh/sshd_config"
 TRANSACTION_DIR=""
 REPLACEMENT_FILE=""
@@ -515,9 +512,9 @@ input_public_key() {
     done
 }
 
-#====================
+#=====================
 # PUBLIC KEY ADDITION
-#====================
+#=====================
 
 add_public_key() {
     local public_key="$1" fingerprint="$2"
@@ -641,9 +638,9 @@ validate_ssh_configuration() {
     echo
 }
 
-#=================
+#================
 # SERVICE RELOAD
-#=================
+#================
 
 reload_ssh_service() {
     echo -e "${CYAN}${INFO}${NC} Reloading SSH service..."
@@ -884,5 +881,4 @@ main() {
     esac
 }
 
-# Execute main function
 main
